@@ -19,10 +19,26 @@ pub struct Settings {
     pub limiter: bool,
     #[serde(default = "default_true")]
     pub direct_sum: bool,
+    #[serde(default = "default_slope")]
+    pub slope_order: u8,
+    #[serde(default)]
+    pub subsonic_hz: f32,
+    #[serde(default = "default_q")]
+    pub filter_q: f32,
+    #[serde(default)]
+    pub show_debug: bool,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_slope() -> u8 {
+    24
+}
+
+fn default_q() -> f32 {
+    0.707
 }
 
 impl Default for Settings {
@@ -39,6 +55,10 @@ impl Default for Settings {
             bypass: false,
             limiter: true,
             direct_sum: true,
+            slope_order: 24,
+            subsonic_hz: 0.0,
+            filter_q: 0.707,
+            show_debug: false,
         }
     }
 }
@@ -53,6 +73,10 @@ impl Settings {
         } else {
             PathBuf::from("bass_bridge_config.json")
         }
+    }
+
+    pub fn config_path_string() -> String {
+        Self::config_path().display().to_string()
     }
 
     pub fn load() -> Self {

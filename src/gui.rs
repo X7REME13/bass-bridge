@@ -1,5 +1,8 @@
-use crate::audio::AudioEngine;
-use crate::dsp::{compute_spectrum_db, lr4_response_db, make_lr4_stage, FFT_SIZE};
+use crate::audio::{AudioDebugSnapshot, AudioEngine};
+use crate::dsp::{
+    compute_rta_30_bands, compute_spectrum_db, crossover_response_db,
+    estimated_filter_group_delay_ms, normalize_slope_order, CrossoverCurve, FFT_SIZE, RTA_30_FREQS,
+};
 use crate::settings::Settings;
 use eframe::egui::{self, Color32, Mesh, Pos2, Rect, Shape, Stroke, Vec2};
 use std::time::Duration;
@@ -20,7 +23,8 @@ const STATUS_WARN: Color32 = Color32::from_rgb(218, 156, 56);
 
 #[derive(PartialEq, Clone, Copy)]
 enum VisualizerTab {
-    Spectrum,
+    Crossover,
+    Rta30,
     Waveform,
 }
 
@@ -39,8 +43,12 @@ pub struct BassBridgeApp {
     bass_fft_db: Vec<f32>,
     smooth_in_db: Vec<f32>,
     smooth_bass_db: Vec<f32>,
+    rta_bars: [f32; 30],
+    rta_peaks: [f32; 30],
+    rta_peak_hold: [f32; 30],
     meter_in: f32,
     meter_out: f32,
+    debug_copied_timer: f32,
 }
 
 impl BassBridgeApp {
@@ -61,15 +69,19 @@ impl BassBridgeApp {
             input_devices,
             default_output_name,
             last_error: None,
-            active_tab: VisualizerTab::Spectrum,
+            active_tab: VisualizerTab::Crossover,
             in_wave: vec![0.0; FFT_SIZE],
             bass_wave: vec![0.0; FFT_SIZE],
             in_fft_db: vec![-96.0; half_fft],
             bass_fft_db: vec![-96.0; half_fft],
             smooth_in_db: vec![-96.0; half_fft],
             smooth_bass_db: vec![-96.0; half_fft],
+            rta_bars: [-96.0; 30],
+            rta_peaks: [-96.0; 30],
+            rta_peak_hold: [0.0; 30],
             meter_in: 0.0,
             meter_out: 0.0,
+            debug_copied_timer: 0.0,
         };
 
         if app.settings.enabled {
@@ -160,6 +172,10 @@ impl BassBridgeApp {
     }
 
     fn update_visualizer_state(&mut self, dt: f32) {
+        if self.debug_copied_timer > 0.0 {
+            self.debug_copied_timer = (self.debug_copied_timer - dt).max(0.0);
+        }
+
         if !self.audio.is_running() {
             self.meter_in = 0.0;
             self.meter_out = 0.0;
@@ -167,6 +183,9 @@ impl BassBridgeApp {
             self.bass_wave.fill(0.0);
             self.smooth_in_db.fill(-96.0);
             self.smooth_bass_db.fill(-96.0);
+            self.rta_bars.fill(-96.0);
+            self.rta_peaks.fill(-96.0);
+            self.rta_peak_hold.fill(0.0);
             return;
         }
 
@@ -178,19 +197,46 @@ impl BassBridgeApp {
         self.audio.tap.snapshot_input(&mut self.in_wave);
         self.audio.tap.snapshot_bass(&mut self.bass_wave);
 
-        if self.active_tab == VisualizerTab::Spectrum {
-            compute_spectrum_db(&self.in_wave, &mut self.in_fft_db);
-            compute_spectrum_db(&self.bass_wave, &mut self.bass_fft_db);
+        let (in_rate, _) = self.audio.active_rates();
+        let sr_in = if in_rate > 0 { in_rate as f32 } else { 48000.0 };
 
-            let alpha_down = 1.0 - (-dt / 0.18).exp();
-            for (cur, &raw) in self.smooth_in_db.iter_mut().zip(self.in_fft_db.iter()) {
-                let alpha = if raw > *cur { 0.65 } else { alpha_down };
-                *cur += alpha * (raw - *cur);
+        match self.active_tab {
+            VisualizerTab::Crossover => {
+                compute_spectrum_db(&self.in_wave, &mut self.in_fft_db);
+                compute_spectrum_db(&self.bass_wave, &mut self.bass_fft_db);
+
+                let alpha_down = 1.0 - (-dt / 0.18).exp();
+                for (cur, &raw) in self.smooth_in_db.iter_mut().zip(self.in_fft_db.iter()) {
+                    let alpha = if raw > *cur { 0.65 } else { alpha_down };
+                    *cur += alpha * (raw - *cur);
+                }
+                for (cur, &raw) in self.smooth_bass_db.iter_mut().zip(self.bass_fft_db.iter()) {
+                    let alpha = if raw > *cur { 0.65 } else { alpha_down };
+                    *cur += alpha * (raw - *cur);
+                }
             }
-            for (cur, &raw) in self.smooth_bass_db.iter_mut().zip(self.bass_fft_db.iter()) {
-                let alpha = if raw > *cur { 0.65 } else { alpha_down };
-                *cur += alpha * (raw - *cur);
+            VisualizerTab::Rta30 => {
+                compute_spectrum_db(&self.in_wave, &mut self.in_fft_db);
+                let mut raw_bands = [-96.0f32; 30];
+                compute_rta_30_bands(&self.in_fft_db, sr_in, &mut raw_bands);
+
+                let alpha_down = 1.0 - (-dt / 0.16).exp();
+                for i in 0..30 {
+                    let raw = raw_bands[i];
+                    let alpha = if raw > self.rta_bars[i] { 0.72 } else { alpha_down };
+                    self.rta_bars[i] += alpha * (raw - self.rta_bars[i]);
+
+                    if self.rta_bars[i] >= self.rta_peaks[i] {
+                        self.rta_peaks[i] = self.rta_bars[i];
+                        self.rta_peak_hold[i] = 0.35;
+                    } else if self.rta_peak_hold[i] > 0.0 {
+                        self.rta_peak_hold[i] = (self.rta_peak_hold[i] - dt).max(0.0);
+                    } else {
+                        self.rta_peaks[i] = (self.rta_peaks[i] - 28.0 * dt).max(self.rta_bars[i]);
+                    }
+                }
             }
+            VisualizerTab::Waveform => {}
         }
     }
 }
@@ -198,12 +244,18 @@ impl BassBridgeApp {
 impl eframe::App for BassBridgeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let running = self.audio.is_running();
-        if running {
+        if running || self.debug_copied_timer > 0.0 {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
         self.update_visualizer_state(dt);
+
+        let snap = if running || self.settings.show_debug {
+            Some(self.audio.debug_snapshot())
+        } else {
+            None
+        };
 
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical()
@@ -249,7 +301,7 @@ impl eframe::App for BassBridgeApp {
                                     .color(Color32::WHITE),
                             )
                             .fill(btn_fill)
-                            .min_size(Vec2::new(68.0, 26.0));
+                            .min_size(Vec2::new(66.0, 26.0));
 
                             if ui.add(btn).clicked() {
                                 if running {
@@ -272,7 +324,15 @@ impl eframe::App for BassBridgeApp {
                                 }
                             }
 
-                            ui.add_space(6.0);
+                            if seg_button(ui, self.settings.show_debug, "Debug")
+                                .on_hover_text("Toggle live audio & DSP telemetry")
+                                .clicked()
+                            {
+                                self.settings.show_debug = !self.settings.show_debug;
+                                self.settings.save();
+                            }
+
+                            ui.add_space(4.0);
 
                             let status_text = if running {
                                 let (ir, or) = self.audio.active_rates();
@@ -464,18 +524,24 @@ impl eframe::App for BassBridgeApp {
                     });
 
                     // ==========================================
-                    // 3. MONITOR CARD (SPECTRUM + WAVEFORM)
+                    // 3. MONITOR CARD (CROSSOVER / 30-BAR / WAVEFORM)
                     // ==========================================
                     render_card(ui, "Monitor", |ui| {
                         ui.horizontal(|ui| {
                             if seg_button(
                                 ui,
-                                self.active_tab == VisualizerTab::Spectrum,
-                                "Spectrum",
+                                self.active_tab == VisualizerTab::Crossover,
+                                "Crossover",
                             )
                             .clicked()
                             {
-                                self.active_tab = VisualizerTab::Spectrum;
+                                self.active_tab = VisualizerTab::Crossover;
+                            }
+                            if seg_button(ui, self.active_tab == VisualizerTab::Rta30, "30-Bar")
+                                .on_hover_text("Full-range 30-band 1/3-octave RTA (25 Hz - 20 kHz)")
+                                .clicked()
+                            {
+                                self.active_tab = VisualizerTab::Rta30;
                             }
                             if seg_button(
                                 ui,
@@ -509,7 +575,7 @@ impl eframe::App for BassBridgeApp {
                         let sr_out = if out_rate > 0 { out_rate as f32 } else { 48000.0 };
 
                         match self.active_tab {
-                            VisualizerTab::Spectrum => {
+                            VisualizerTab::Crossover => {
                                 let (new_cutoff, finalize_drag) = render_spectrum_plot(
                                     ui,
                                     &self.smooth_in_db,
@@ -527,6 +593,15 @@ impl eframe::App for BassBridgeApp {
                                     self.settings.save();
                                 }
                             }
+                            VisualizerTab::Rta30 => {
+                                render_rta_30_plot(
+                                    ui,
+                                    &self.rta_bars,
+                                    &self.rta_peaks,
+                                    self.settings.cutoff_hz,
+                                    running,
+                                );
+                            }
                             VisualizerTab::Waveform => {
                                 render_oscilloscope(
                                     ui,
@@ -543,20 +618,20 @@ impl eframe::App for BassBridgeApp {
                     // 4. CROSSOVER & OUTPUT CARD
                     // ==========================================
                     render_card(ui, "Crossover", |ui| {
-                        let slider_w = (ui.available_width() - 250.0).max(120.0);
+                        let slider_w = (ui.available_width() - 255.0).max(120.0);
                         let mut needs_sync = false;
                         let mut needs_save = false;
 
                         egui::Grid::new("crossover-grid")
                             .num_columns(3)
-                            .spacing([10.0, 8.0])
+                            .spacing([10.0, 7.0])
                             .show(ui, |ui| {
                                 // Cutoff
                                 ui.label(egui::RichText::new("Cutoff").color(TEXT_MUTED));
                                 let mut cutoff = self.settings.cutoff_hz;
                                 let r_cut = ui.add_sized(
                                     [slider_w, 20.0],
-                                    egui::Slider::new(&mut cutoff, 20.0..=300.0)
+                                    egui::Slider::new(&mut cutoff, 20.0..=400.0)
                                         .step_by(1.0)
                                         .suffix(" Hz"),
                                 );
@@ -584,6 +659,93 @@ impl eframe::App for BassBridgeApp {
                                 });
                                 ui.end_row();
 
+                                // Subsonic HPF
+                                ui.label(egui::RichText::new("Subsonic").color(TEXT_MUTED));
+                                let mut sub_hz = self.settings.subsonic_hz;
+                                let r_sub = ui.add_sized(
+                                    [slider_w, 20.0],
+                                    egui::Slider::new(&mut sub_hz, 0.0..=60.0)
+                                        .step_by(1.0)
+                                        .suffix(" Hz"),
+                                )
+                                .on_hover_text("2nd-order high-pass filter protecting ported subs/shakers (< 5 Hz = Off)");
+                                if r_sub.changed() {
+                                    self.settings.subsonic_hz = if sub_hz < 5.0 { 0.0 } else { sub_hz };
+                                    needs_sync = true;
+                                    if !r_sub.dragged() {
+                                        needs_save = true;
+                                    }
+                                }
+                                if r_sub.drag_stopped() {
+                                    needs_save = true;
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let is_off = self.settings.subsonic_hz < 5.0;
+                                    if seg_button(ui, is_off, "Off").clicked() {
+                                        self.settings.subsonic_hz = 0.0;
+                                        needs_sync = true;
+                                        needs_save = true;
+                                    }
+                                    for &hz in &[20.0f32, 30.0] {
+                                        let active =
+                                            (self.settings.subsonic_hz - hz).abs() < 0.5;
+                                        if seg_button(ui, active, &format!("{hz:.0}")).clicked() {
+                                            self.settings.subsonic_hz = hz;
+                                            needs_sync = true;
+                                            needs_save = true;
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+
+                                // Slope & Q Resonance
+                                ui.label(egui::RichText::new("Slope / Q").color(TEXT_MUTED));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    let cur_slope = normalize_slope_order(self.settings.slope_order);
+                                    for &order in &[12u8, 24, 36, 48] {
+                                        if seg_button(ui, cur_slope == order, &format!("{order} dB"))
+                                            .clicked()
+                                        {
+                                            self.settings.slope_order = order;
+                                            needs_sync = true;
+                                            needs_save = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(egui::RichText::new("Q").size(11.0).color(TEXT_MUTED));
+                                    let mut q = self.settings.filter_q;
+                                    let r_q = ui.add_sized(
+                                        [88.0, 20.0],
+                                        egui::Slider::new(&mut q, 0.50..=2.00)
+                                            .step_by(0.05)
+                                            .fixed_decimals(2),
+                                    )
+                                    .on_hover_text("Crossover knee damping/resonance (0.71 = flat)");
+                                    if r_q.changed() {
+                                        self.settings.filter_q = q;
+                                        needs_sync = true;
+                                        if !r_q.dragged() {
+                                            needs_save = true;
+                                        }
+                                    }
+                                    if r_q.drag_stopped() {
+                                        needs_save = true;
+                                    }
+                                    if (self.settings.filter_q - 0.707).abs() > 0.02
+                                        && seg_button(ui, false, "Flat").clicked()
+                                    {
+                                        self.settings.filter_q = 0.707;
+                                        needs_sync = true;
+                                        needs_save = true;
+                                    }
+                                });
+                                ui.end_row();
+
                                 // Gain
                                 ui.label(egui::RichText::new("Gain").color(TEXT_MUTED));
                                 let mut gain = self.settings.gain_db;
@@ -603,13 +765,24 @@ impl eframe::App for BassBridgeApp {
                                 if r_gain.drag_stopped() {
                                     needs_save = true;
                                 }
-                                let gain_hint = if self.settings.direct_sum && !self.settings.stereo
-                                {
-                                    "Effective w/ sum: +6 dB"
+
+                                let gr_db = snap.as_ref().map(|s| s.limiter_gr_db).unwrap_or(0.0);
+                                if gr_db < -0.2 {
+                                    ui.label(
+                                        egui::RichText::new(format!("Limiter GR {gr_db:.1} dB"))
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(ACCENT_AMBER),
+                                    );
                                 } else {
-                                    "24 dB/oct LR4"
-                                };
-                                ui.label(egui::RichText::new(gain_hint).size(11.0).color(TEXT_DIM));
+                                    ui.label(
+                                        egui::RichText::new(slope_summary_label(
+                                            self.settings.slope_order,
+                                        ))
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                    );
+                                }
                                 ui.end_row();
 
                                 // Delay
@@ -696,7 +869,9 @@ impl eframe::App for BassBridgeApp {
                             }
 
                             if seg_button(ui, self.settings.limiter, "Limiter")
-                                .on_hover_text("Envelope peak limiter with C1 soft ceiling at -0.7 dBFS")
+                                .on_hover_text(
+                                    "Envelope peak limiter with C1 soft ceiling at -0.7 dBFS",
+                                )
                                 .clicked()
                             {
                                 self.settings.limiter = !self.settings.limiter;
@@ -714,7 +889,7 @@ impl eframe::App for BassBridgeApp {
                             }
 
                             if seg_button(ui, self.settings.bypass, "Bypass")
-                                .on_hover_text("Bypass LR4 filter for direct A/B comparison")
+                                .on_hover_text("Bypass crossover filtering for direct A/B comparison")
                                 .clicked()
                             {
                                 self.settings.bypass = !self.settings.bypass;
@@ -730,8 +905,42 @@ impl eframe::App for BassBridgeApp {
                             self.settings.save();
                         }
                     });
+
+                    // ==========================================
+                    // 5. COLLAPSIBLE DEBUG TELEMETRY CARD
+                    // ==========================================
+                    if self.settings.show_debug {
+                        let debug_snap = snap.unwrap_or_default();
+                        let cfg_path = Settings::config_path_string();
+                        if render_debug_card(
+                            ui,
+                            &debug_snap,
+                            &self.settings,
+                            (self.meter_in, self.meter_out),
+                            &cfg_path,
+                            self.debug_copied_timer > 0.0,
+                        ) {
+                            let text = format_debug_report(
+                                &debug_snap,
+                                &self.settings,
+                                (self.meter_in, self.meter_out),
+                                &cfg_path,
+                            );
+                            ui.output_mut(|o| o.copied_text = text);
+                            self.debug_copied_timer = 1.5;
+                        }
+                    }
                 });
         });
+    }
+}
+
+fn slope_summary_label(order: u8) -> &'static str {
+    match normalize_slope_order(order) {
+        12 => "BW2 · -12 dB/oct",
+        24 => "LR4 · -24 dB/oct",
+        36 => "BW6 · -36 dB/oct",
+        _ => "LR8 · -48 dB/oct",
     }
 }
 
@@ -740,6 +949,14 @@ fn format_khz(rate_hz: u32) -> String {
         format!("{}", rate_hz / 1000)
     } else {
         format!("{:.1}", rate_hz as f32 / 1000.0)
+    }
+}
+
+fn format_dbfs(linear: f32) -> String {
+    if linear > 0.0001 {
+        format!("{:.1} dBFS", (20.0 * linear.log10()).clamp(-80.0, 12.0))
+    } else {
+        "-inf dBFS".to_string()
     }
 }
 
@@ -796,9 +1013,15 @@ fn render_card<R>(
 }
 
 // ==========================================
-// REAL-TIME FFT SPECTRUM + LR4 CURVE
+// REAL-TIME FFT SPECTRUM + CROSSOVER CURVE
 // ==========================================
-fn sample_spectrum_band_db(bins: &[f32], sample_rate: f32, hz_lo: f32, hz_center: f32, hz_hi: f32) -> f32 {
+fn sample_spectrum_band_db(
+    bins: &[f32],
+    sample_rate: f32,
+    hz_lo: f32,
+    hz_center: f32,
+    hz_hi: f32,
+) -> f32 {
     if bins.is_empty() {
         return -96.0;
     }
@@ -857,7 +1080,7 @@ fn render_spectrum_plot(
     settings: &Settings,
     running: bool,
 ) -> (Option<f32>, bool) {
-    let desired_size = Vec2::new(ui.available_width(), 155.0);
+    let desired_size = Vec2::new(ui.available_width(), 160.0);
     let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
@@ -878,7 +1101,6 @@ fn render_spectrum_plot(
         plot.bottom() - norm * plot.height()
     };
 
-    // Horizontal dB grid
     for &db in &[0.0f32, -12.0, -24.0, -36.0, -48.0] {
         let y = y_of(db);
         let grid_color = if db == 0.0 {
@@ -899,8 +1121,7 @@ fn render_spectrum_plot(
         );
     }
 
-    // Vertical Hz grid
-    for &hz in &[30.0f32, 50.0, 80.0, 120.0, 200.0, 500.0] {
+    for &hz in &[30.0f32, 50.0, 80.0, 120.0, 200.0, 400.0, 700.0] {
         let x = x_of(hz);
         painter.line_segment(
             [Pos2::new(x, plot.top()), Pos2::new(x, plot.bottom())],
@@ -968,19 +1189,19 @@ fn render_spectrum_plot(
         painter.add(Shape::line(bass_pts, Stroke::new(1.8, ACCENT_AMBER)));
     }
 
-    // Analytical LR4 crossover response overlay (zero audio thread locking)
-    let stage = make_lr4_stage(settings.cutoff_hz as f64, sample_rate_out as f64);
-    let gain_f64 = settings.gain_db as f64;
-    let lr4_pts: Vec<Pos2> = freqs
+    // Analytical multi-slope crossover + subsonic HPF overlay (lock-free)
+    let curve = CrossoverCurve::new(
+        settings.cutoff_hz as f64,
+        settings.slope_order,
+        settings.filter_q as f64,
+        settings.subsonic_hz as f64,
+        settings.gain_db as f64,
+        settings.bypass,
+        sample_rate_out as f64,
+    );
+    let curve_pts: Vec<Pos2> = freqs
         .iter()
-        .map(|&hz| {
-            let db = if settings.bypass {
-                gain_f64
-            } else {
-                2.0 * stage.gain_db_at(hz as f64) + gain_f64
-            } as f32;
-            Pos2::new(x_of(hz), y_of(db))
-        })
+        .map(|&hz| Pos2::new(x_of(hz), y_of(curve.gain_db_at(hz as f64) as f32)))
         .collect();
 
     let curve_color = if settings.bypass {
@@ -988,14 +1209,28 @@ fn render_spectrum_plot(
     } else {
         Color32::from_rgb(245, 200, 145)
     };
-    painter.add(Shape::line(lr4_pts, Stroke::new(1.5, curve_color)));
+    painter.add(Shape::line(curve_pts, Stroke::new(1.5, curve_color)));
+
+    // Subsonic HPF marker when enabled
+    if settings.subsonic_hz >= 5.0 && !settings.bypass {
+        let hpf_x = x_of(settings.subsonic_hz.clamp(20.0, 60.0));
+        if settings.subsonic_hz >= 20.0 {
+            painter.line_segment(
+                [Pos2::new(hpf_x, plot.top()), Pos2::new(hpf_x, plot.bottom())],
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(104, 138, 178, 95)),
+            );
+        }
+    }
 
     // Cutoff marker & interactive handle
     let cut_hz = settings.cutoff_hz.clamp(20.0, 1000.0);
     let cut_x = x_of(cut_hz);
-    let cut_db = lr4_response_db(
+    let cut_db = crossover_response_db(
         cut_hz as f64,
-        gain_f64,
+        settings.slope_order,
+        settings.filter_q as f64,
+        settings.subsonic_hz as f64,
+        settings.gain_db as f64,
         settings.bypass,
         sample_rate_out as f64,
         cut_hz as f64,
@@ -1013,15 +1248,173 @@ fn render_spectrum_plot(
         Stroke::new(1.0, Color32::WHITE),
     );
 
-    if running {
-        painter.text(
-            Pos2::new(plot.right() - 2.0, plot.top() + 2.0),
-            egui::Align2::RIGHT_TOP,
-            format!("{cut_hz:.0} Hz"),
-            egui::FontId::monospace(10.0),
-            TEXT_MUTED,
-        );
+    let corner_text = if running {
+        format!("{cut_hz:.0} Hz · {} dB", normalize_slope_order(settings.slope_order))
     } else {
+        "Idle".to_string()
+    };
+    painter.text(
+        Pos2::new(plot.right() - 2.0, plot.top() + 2.0),
+        egui::Align2::RIGHT_TOP,
+        corner_text,
+        egui::FontId::monospace(10.0),
+        if running { TEXT_MUTED } else { TEXT_DIM },
+    );
+
+    let mut dragged_cutoff = None;
+    if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let frac = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
+            let hz = 10f32
+                .powf(low_log + frac * (high_log - low_log))
+                .clamp(20.0, 400.0);
+            dragged_cutoff = Some(hz.round());
+        }
+    }
+    let finalize = response.drag_stopped() || response.clicked();
+    (dragged_cutoff, finalize)
+}
+
+// ==========================================
+// 30-BAR FULL-RANGE RTA (25 Hz - 20 kHz)
+// ==========================================
+fn render_rta_30_plot(
+    ui: &mut egui::Ui,
+    rta_bars: &[f32; 30],
+    rta_peaks: &[f32; 30],
+    cutoff_hz: f32,
+    running: bool,
+) {
+    let desired_size = Vec2::new(ui.available_width(), 160.0);
+    let (rect, _response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, 5.0, BG_PLOT);
+    painter.rect_stroke(rect, 5.0, Stroke::new(1.0, BORDER));
+
+    let plot = Rect::from_min_max(
+        Pos2::new(rect.left() + 30.0, rect.top() + 10.0),
+        Pos2::new(rect.right() - 8.0, rect.bottom() - 18.0),
+    );
+    let min_db = -60.0f32;
+    let max_db = 0.0f32;
+    let y_of = |db: f32| {
+        let norm = (db.clamp(min_db, max_db) - min_db) / (max_db - min_db);
+        plot.bottom() - norm * plot.height()
+    };
+
+    for &db in &[0.0f32, -12.0, -24.0, -36.0, -48.0] {
+        let y = y_of(db);
+        let grid_color = if db == 0.0 {
+            Color32::from_rgb(56, 62, 74)
+        } else {
+            Color32::from_rgb(24, 28, 35)
+        };
+        painter.line_segment(
+            [Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            Stroke::new(0.7, grid_color),
+        );
+        painter.text(
+            Pos2::new(plot.left() - 4.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{db:.0}"),
+            egui::FontId::monospace(9.0),
+            TEXT_DIM,
+        );
+    }
+
+    let slot_w = plot.width() / 30.0;
+    let gap = (slot_w * 0.22).clamp(1.5, 4.0);
+    let bar_w = (slot_w - gap).max(3.0);
+
+    for i in 0..30 {
+        let x0 = plot.left() + i as f32 * slot_w + gap * 0.5;
+        let track_rect = Rect::from_min_max(
+            Pos2::new(x0, plot.top()),
+            Pos2::new(x0 + bar_w, plot.bottom()),
+        );
+        painter.rect_filled(track_rect, 1.5, Color32::from_rgb(19, 22, 28));
+
+        let fc = RTA_30_FREQS[i];
+        let is_sub = fc <= cutoff_hz;
+        let bar_color = if is_sub { ACCENT_AMBER } else { ACCENT_BLUE };
+
+        if running {
+            let norm = ((rta_bars[i] - min_db) / (max_db - min_db)).clamp(0.0, 1.0);
+            if norm > 0.005 {
+                let top_y = plot.bottom() - norm * plot.height();
+                let bar_rect = Rect::from_min_max(
+                    Pos2::new(x0, top_y),
+                    Pos2::new(x0 + bar_w, plot.bottom()),
+                );
+                painter.rect_filled(bar_rect, 1.5, bar_color);
+
+                if rta_bars[i] > -1.0 {
+                    let clip_bottom = (top_y + 4.0).min(plot.bottom());
+                    let clip_rect = Rect::from_min_max(
+                        Pos2::new(x0, top_y),
+                        Pos2::new(x0 + bar_w, clip_bottom),
+                    );
+                    painter.rect_filled(clip_rect, 1.0, STATUS_RED);
+                }
+            }
+
+            let peak_norm = ((rta_peaks[i] - min_db) / (max_db - min_db)).clamp(0.0, 1.0);
+            if peak_norm > 0.01 {
+                let peak_y = plot.bottom() - peak_norm * plot.height();
+                let cap_color = if rta_peaks[i] > -1.0 {
+                    STATUS_RED
+                } else if is_sub {
+                    Color32::from_rgb(248, 195, 140)
+                } else {
+                    Color32::from_rgb(185, 205, 228)
+                };
+                painter.line_segment(
+                    [Pos2::new(x0, peak_y), Pos2::new(x0 + bar_w, peak_y)],
+                    Stroke::new(1.8, cap_color),
+                );
+            }
+        }
+    }
+
+    // Octave labels aligned under every 3rd ISO 1/3-octave bar
+    for &(idx, label) in &[
+        (1usize, "31"),
+        (4, "63"),
+        (7, "125"),
+        (10, "250"),
+        (13, "500"),
+        (16, "1k"),
+        (19, "2k"),
+        (22, "4k"),
+        (25, "8k"),
+        (28, "16k"),
+    ] {
+        let cx = plot.left() + (idx as f32 + 0.5) * slot_w;
+        painter.text(
+            Pos2::new(cx, plot.bottom() + 4.0),
+            egui::Align2::CENTER_TOP,
+            label,
+            egui::FontId::monospace(9.0),
+            TEXT_DIM,
+        );
+    }
+
+    painter.text(
+        Pos2::new(plot.left() + 4.0, plot.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        "Sub Band",
+        egui::FontId::proportional(9.5),
+        ACCENT_AMBER,
+    );
+    painter.text(
+        Pos2::new(plot.left() + 62.0, plot.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        "Full Range (30-Band)",
+        egui::FontId::proportional(9.5),
+        ACCENT_BLUE,
+    );
+    if !running {
         painter.text(
             Pos2::new(plot.right() - 2.0, plot.top() + 2.0),
             egui::Align2::RIGHT_TOP,
@@ -1030,19 +1423,6 @@ fn render_spectrum_plot(
             TEXT_DIM,
         );
     }
-
-    let mut dragged_cutoff = None;
-    if response.dragged() || response.clicked() {
-        if let Some(pos) = response.interact_pointer_pos() {
-            let frac = ((pos.x - plot.left()) / plot.width().max(1.0)).clamp(0.0, 1.0);
-            let hz = 10f32
-                .powf(low_log + frac * (high_log - low_log))
-                .clamp(20.0, 300.0);
-            dragged_cutoff = Some(hz.round());
-        }
-    }
-    let finalize = response.drag_stopped() || response.clicked();
-    (dragged_cutoff, finalize)
 }
 
 // ==========================================
@@ -1076,7 +1456,7 @@ fn render_oscilloscope(
     bypass: bool,
     running: bool,
 ) {
-    let desired_size = Vec2::new(ui.available_width(), 155.0);
+    let desired_size = Vec2::new(ui.available_width(), 160.0);
     let (rect, _response) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -1085,15 +1465,17 @@ fn render_oscilloscope(
 
     let mid_y = rect.center().y;
     painter.line_segment(
-        [Pos2::new(rect.left() + 1.0, mid_y), Pos2::new(rect.right() - 1.0, mid_y)],
+        [
+            Pos2::new(rect.left() + 1.0, mid_y),
+            Pos2::new(rect.right() - 1.0, mid_y),
+        ],
         Stroke::new(0.8, Color32::from_rgb(35, 40, 50)),
     );
 
     let window = 1600usize.min(in_wave.len()).min(bass_wave.len());
     if running && window >= 8 {
         let trig = if !bypass {
-            find_rising_trigger(bass_wave, window)
-                .or_else(|| find_rising_trigger(in_wave, window))
+            find_rising_trigger(bass_wave, window).or_else(|| find_rising_trigger(in_wave, window))
         } else {
             find_rising_trigger(in_wave, window)
         }
@@ -1110,14 +1492,20 @@ fn render_oscilloscope(
         let in_points: Vec<Pos2> = (0..draw_count)
             .map(|i| {
                 let s = in_slice[i * stride];
-                Pos2::new(rect.left() + i as f32 * step_x, mid_y - s.clamp(-1.0, 1.0) * amp)
+                Pos2::new(
+                    rect.left() + i as f32 * step_x,
+                    mid_y - s.clamp(-1.0, 1.0) * amp,
+                )
             })
             .collect();
 
         let bass_points: Vec<Pos2> = (0..draw_count)
             .map(|i| {
                 let s = bass_slice[i * stride];
-                Pos2::new(rect.left() + i as f32 * step_x, mid_y - s.clamp(-1.0, 1.0) * amp)
+                Pos2::new(
+                    rect.left() + i as f32 * step_x,
+                    mid_y - s.clamp(-1.0, 1.0) * amp,
+                )
             })
             .collect();
 
@@ -1206,4 +1594,245 @@ fn render_level_meter(ui: &mut egui::Ui, label: &str, peak: f32, bar_color: Colo
         egui::FontId::monospace(9.5),
         TEXT_DIM,
     );
+}
+
+// ==========================================
+// COLLAPSIBLE DEBUG TELEMETRY CARD
+// ==========================================
+fn render_debug_card(
+    ui: &mut egui::Ui,
+    snap: &AudioDebugSnapshot,
+    settings: &Settings,
+    peaks: (f32, f32),
+    config_path: &str,
+    copied_recently: bool,
+) -> bool {
+    let mut copy_clicked = false;
+
+    egui::Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .rounding(egui::Rounding::same(6.0))
+        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Debug")
+                        .size(11.0)
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let lbl = if copied_recently { "Copied" } else { "Copy" };
+                    if seg_button(ui, copied_recently, lbl).clicked() {
+                        copy_clicked = true;
+                    }
+                });
+            });
+            ui.add_space(4.0);
+
+            let (in_str, out_str, cb_str) = if snap.running {
+                let m = &snap.meta;
+                let in_cb_ms = snap.cb_in_frames as f32 * 1000.0 / m.input_rate.max(1) as f32;
+                let out_cb_ms = snap.cb_out_frames as f32 * 1000.0 / m.output_rate.max(1) as f32;
+                (
+                    format!(
+                        "{} ({}) · {} · {}ch · {} Hz · {}",
+                        m.input_name,
+                        m.input_mode,
+                        m.input_format,
+                        m.input_channels,
+                        m.input_rate,
+                        m.input_buf_mode
+                    ),
+                    format!(
+                        "{} · {} · {}ch · {} Hz · {}",
+                        m.output_name,
+                        m.output_format,
+                        m.output_channels,
+                        m.output_rate,
+                        m.output_buf_mode
+                    ),
+                    format!(
+                        "in: {} ({}f / {:.1} ms) · out: {} ({}f / {:.1} ms)",
+                        snap.capture_callbacks,
+                        snap.cb_in_frames,
+                        in_cb_ms,
+                        snap.playback_callbacks,
+                        snap.cb_out_frames,
+                        out_cb_ms
+                    ),
+                )
+            } else {
+                (
+                    "Stopped".to_string(),
+                    "Stopped".to_string(),
+                    "Idle".to_string(),
+                )
+            };
+
+            let gd_ms = estimated_filter_group_delay_ms(
+                settings.cutoff_hz as f64,
+                settings.slope_order,
+                settings.bypass,
+            );
+            let sub_str = if settings.subsonic_hz >= 5.0 {
+                format!("{:.0} Hz", settings.subsonic_hz)
+            } else {
+                "Off".to_string()
+            };
+            let mode_str = if settings.stereo {
+                "Stereo"
+            } else if settings.direct_sum {
+                "Mono +6dB"
+            } else {
+                "Mono -6dB"
+            };
+            let in_rate = snap.meta.input_rate.max(48000) as f32;
+            let fifo_ms = snap.fifo_post_frames as f32 * 1000.0 / in_rate;
+            let trough_ms = snap.fifo_trough_frames as f32 * 1000.0 / in_rate;
+
+            egui::Grid::new("debug-telemetry-grid")
+                .num_columns(2)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    debug_row(ui, "Input", &in_str);
+                    debug_row(ui, "Output", &out_str);
+                    debug_row(ui, "Callbacks", &cb_str);
+                    debug_row(
+                        ui,
+                        "Jitter / FIFO",
+                        &format!(
+                            "primed: {} · fifo: {}f ({:.1} ms) · trough: {}f ({:.1} ms) · cushion: {:.1} ms",
+                            if snap.primed { "yes" } else { "no" },
+                            snap.fifo_post_frames,
+                            fifo_ms,
+                            snap.fifo_trough_frames,
+                            trough_ms,
+                            snap.cushion_ms
+                        ),
+                    );
+                    debug_row(
+                        ui,
+                        "Sync / Delay",
+                        &format!(
+                            "drift: {:+.0} ppm · est buf: {:.1} ms · filter gd: {:.1} ms · user delay: {:.1} ms",
+                            snap.drift_ppm, snap.buffer_ms, gd_ms, settings.delay_ms
+                        ),
+                    );
+                    debug_row(
+                        ui,
+                        "Events",
+                        &format!(
+                            "ch drops: {} · underruns: {} · overrun trims: {}",
+                            snap.channel_drops, snap.active_underruns, snap.overrun_trims
+                        ),
+                    );
+                    debug_row(
+                        ui,
+                        "DSP Chain",
+                        &format!(
+                            "{} dB/oct @ {:.0} Hz · Q {:.2} · HPF {} · {} · gain {:+.1} dB · GR {:.1} dB",
+                            normalize_slope_order(settings.slope_order),
+                            settings.cutoff_hz,
+                            settings.filter_q,
+                            sub_str,
+                            mode_str,
+                            settings.gain_db,
+                            snap.limiter_gr_db
+                        ),
+                    );
+                    debug_row(
+                        ui,
+                        "Peaks",
+                        &format!("IN {} · OUT {}", format_dbfs(peaks.0), format_dbfs(peaks.1)),
+                    );
+                    debug_row(ui, "Config", config_path);
+                });
+        });
+
+    copy_clicked
+}
+
+fn debug_row(ui: &mut egui::Ui, key: &str, val: &str) {
+    ui.label(
+        egui::RichText::new(key)
+            .size(10.5)
+            .monospace()
+            .color(TEXT_DIM),
+    );
+    ui.label(
+        egui::RichText::new(val)
+            .size(10.5)
+            .monospace()
+            .color(TEXT_PRIMARY),
+    );
+    ui.end_row();
+}
+
+fn format_debug_report(
+    snap: &AudioDebugSnapshot,
+    settings: &Settings,
+    peaks: (f32, f32),
+    config_path: &str,
+) -> String {
+    let m = &snap.meta;
+    let gd_ms = estimated_filter_group_delay_ms(
+        settings.cutoff_hz as f64,
+        settings.slope_order,
+        settings.bypass,
+    );
+    format!(
+        "BassBridge v{} Debug Report\n\
+         Running: {} | Primed: {}\n\
+         Input: {} ({}) | {} | {}ch | {} Hz | {}\n\
+         Output: {} | {} | {}ch | {} Hz | {}\n\
+         Callbacks: in={} ({}f) out={} ({}f)\n\
+         FIFO: post={}f trough={}f cushion={:.1}ms drift={:+.0}ppm est_buf={:.1}ms filter_gd={:.1}ms\n\
+         Events: drops={} underruns={} overruns={}\n\
+         DSP: {}dB/oct fc={:.0}Hz Q={:.2} hpf={:.0}Hz gain={:+.1}dB stereo={} direct_sum={} limiter={} phase_inv={} bypass={} GR={:.1}dB\n\
+         Peaks: IN={} OUT={}\n\
+         Config: {}",
+        env!("CARGO_PKG_VERSION"),
+        snap.running,
+        snap.primed,
+        m.input_name,
+        m.input_mode,
+        m.input_format,
+        m.input_channels,
+        m.input_rate,
+        m.input_buf_mode,
+        m.output_name,
+        m.output_format,
+        m.output_channels,
+        m.output_rate,
+        m.output_buf_mode,
+        snap.capture_callbacks,
+        snap.cb_in_frames,
+        snap.playback_callbacks,
+        snap.cb_out_frames,
+        snap.fifo_post_frames,
+        snap.fifo_trough_frames,
+        snap.cushion_ms,
+        snap.drift_ppm,
+        snap.buffer_ms,
+        gd_ms,
+        snap.channel_drops,
+        snap.active_underruns,
+        snap.overrun_trims,
+        normalize_slope_order(settings.slope_order),
+        settings.cutoff_hz,
+        settings.filter_q,
+        settings.subsonic_hz,
+        settings.gain_db,
+        settings.stereo,
+        settings.direct_sum,
+        settings.limiter,
+        settings.phase_inverted,
+        settings.bypass,
+        snap.limiter_gr_db,
+        format_dbfs(peaks.0),
+        format_dbfs(peaks.1),
+        config_path
+    )
 }

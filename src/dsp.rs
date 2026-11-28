@@ -1,7 +1,14 @@
 use std::collections::VecDeque;
-use std::f64::consts::PI;
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
 
 pub const FFT_SIZE: usize = 4096;
+
+/// Standard ISO 1/3-octave center frequencies (25 Hz - 20 kHz, 30 bands).
+pub const RTA_30_FREQS: [f32; 30] = [
+    25.0, 31.5, 40.0, 50.0, 63.0, 80.0, 100.0, 125.0, 160.0, 200.0,
+    250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0, 1250.0, 1600.0, 2000.0,
+    2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0, 20000.0,
+];
 
 /// Direct Form I biquad filter with analytical frequency response evaluation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -50,6 +57,47 @@ impl Biquad {
         }
     }
 
+    /// 2nd-order high-pass filter with cutoff frequency `fc` and Q factor.
+    pub fn highpass(fc: f64, q: f64, sample_rate: f64) -> Self {
+        let sr = sample_rate.max(8.0);
+        let nyquist = sr * 0.5;
+        let fc = fc.clamp(1.0, nyquist - 1.0);
+        let omega = 2.0 * PI * fc / sr;
+        let sin_omega = omega.sin();
+        let cos_omega = omega.cos();
+        let alpha = sin_omega / (2.0 * q.max(0.1));
+
+        let a0 = 1.0 + alpha;
+        let b0 = ((1.0 + cos_omega) * 0.5) / a0;
+        let b1 = -(1.0 + cos_omega) / a0;
+        let b2 = ((1.0 + cos_omega) * 0.5) / a0;
+        let a1 = (-2.0 * cos_omega) / a0;
+        let a2 = (1.0 - alpha) / a0;
+
+        Self {
+            sample_rate: sr,
+            b0,
+            b1,
+            b2,
+            a1,
+            a2,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn copy_coeffs_from(&mut self, other: &Biquad) {
+        self.sample_rate = other.sample_rate;
+        self.b0 = other.b0;
+        self.b1 = other.b1;
+        self.b2 = other.b2;
+        self.a1 = other.a1;
+        self.a2 = other.a2;
+    }
+
     /// Evaluates filter magnitude response in dB at `hz` using H(e^{jw}).
     pub fn gain_db_at(&self, hz: f64) -> f64 {
         let w = std::f64::consts::TAU * hz / self.sample_rate.max(1.0);
@@ -83,25 +131,154 @@ impl Biquad {
     }
 }
 
-pub fn make_lr4_stage(cutoff_hz: f64, sample_rate: f64) -> Biquad {
-    let cutoff = cutoff_hz.clamp(20.0, 1000.0);
-    Biquad::lowpass(cutoff, std::f64::consts::FRAC_1_SQRT_2, sample_rate.max(1.0))
+pub fn normalize_slope_order(order: u8) -> u8 {
+    match order {
+        12 | 24 | 36 | 48 => order,
+        _ => 24,
+    }
 }
 
-/// Evaluates the LR4 magnitude response in dB without locking the audio thread.
-pub fn lr4_response_db(
+/// Builds cascaded biquad low-pass stages for 12 (BW2), 24 (LR4), 36 (BW6), or 48 (LR8) dB/oct.
+pub fn build_lpf_stages(
     cutoff_hz: f64,
+    slope_order: u8,
+    user_q: f64,
+    sample_rate: f64,
+) -> ([Biquad; 4], usize) {
+    let fc = cutoff_hz.clamp(20.0, 1000.0);
+    let sr = sample_rate.max(8.0);
+    let order = normalize_slope_order(slope_order);
+    let q_clamped = user_q.clamp(0.5, 2.0);
+    let q_scale = if (q_clamped - FRAC_1_SQRT_2).abs() < 0.002 {
+        1.0
+    } else {
+        (q_clamped / FRAC_1_SQRT_2).powf(0.7)
+    };
+
+    let mut stages = [Biquad::default(); 4];
+    let active = match order {
+        12 => {
+            let q0 = (FRAC_1_SQRT_2 * q_scale).clamp(0.45, 3.5);
+            stages[0] = Biquad::lowpass(fc, q0, sr);
+            1
+        }
+        24 => {
+            let q1 = (FRAC_1_SQRT_2 * q_scale).clamp(0.45, 3.5);
+            stages[0] = Biquad::lowpass(fc, FRAC_1_SQRT_2, sr);
+            stages[1] = Biquad::lowpass(fc, q1, sr);
+            2
+        }
+        36 => {
+            let q2 = (1.9318516526 * q_scale).clamp(0.45, 3.5);
+            stages[0] = Biquad::lowpass(fc, 0.5176380902, sr);
+            stages[1] = Biquad::lowpass(fc, FRAC_1_SQRT_2, sr);
+            stages[2] = Biquad::lowpass(fc, q2, sr);
+            3
+        }
+        _ => {
+            let q3 = (1.3065629649 * q_scale).clamp(0.45, 3.5);
+            stages[0] = Biquad::lowpass(fc, 0.5411961001, sr);
+            stages[1] = Biquad::lowpass(fc, 0.5411961001, sr);
+            stages[2] = Biquad::lowpass(fc, 1.3065629649, sr);
+            stages[3] = Biquad::lowpass(fc, q3, sr);
+            4
+        }
+    };
+
+    (stages, active)
+}
+
+/// Reusable analytical crossover curve evaluator for lock-free UI plotting.
+pub struct CrossoverCurve {
+    stages: [Biquad; 4],
+    active_stages: usize,
+    hpf: Option<Biquad>,
+    gain_db: f64,
+    bypass: bool,
+}
+
+impl CrossoverCurve {
+    pub fn new(
+        cutoff_hz: f64,
+        slope_order: u8,
+        filter_q: f64,
+        subsonic_hz: f64,
+        gain_db: f64,
+        bypass: bool,
+        sample_rate: f64,
+    ) -> Self {
+        let sr = sample_rate.max(8.0);
+        let (stages, active_stages) = build_lpf_stages(cutoff_hz, slope_order, filter_q, sr);
+        let hpf = if subsonic_hz >= 5.0 {
+            Some(Biquad::highpass(
+                subsonic_hz.clamp(5.0, 120.0),
+                FRAC_1_SQRT_2,
+                sr,
+            ))
+        } else {
+            None
+        };
+        Self {
+            stages,
+            active_stages,
+            hpf,
+            gain_db,
+            bypass,
+        }
+    }
+
+    pub fn gain_db_at(&self, hz: f64) -> f64 {
+        if self.bypass {
+            return self.gain_db;
+        }
+        let mut total = self.gain_db;
+        for stage in &self.stages[..self.active_stages] {
+            total += stage.gain_db_at(hz);
+        }
+        if let Some(ref hpf) = self.hpf {
+            total += hpf.gain_db_at(hz);
+        }
+        total
+    }
+}
+
+/// Evaluates the full crossover magnitude response in dB without locking the audio thread.
+#[allow(clippy::too_many_arguments)]
+pub fn crossover_response_db(
+    cutoff_hz: f64,
+    slope_order: u8,
+    filter_q: f64,
+    subsonic_hz: f64,
     gain_db: f64,
     bypass: bool,
     sample_rate: f64,
     hz: f64,
 ) -> f64 {
+    CrossoverCurve::new(
+        cutoff_hz,
+        slope_order,
+        filter_q,
+        subsonic_hz,
+        gain_db,
+        bypass,
+        sample_rate,
+    )
+    .gain_db_at(hz)
+}
+
+/// Analytical low-frequency passband group delay of the crossover filter in milliseconds.
+pub fn estimated_filter_group_delay_ms(cutoff_hz: f64, slope_order: u8, bypass: bool) -> f32 {
     if bypass {
-        gain_db
-    } else {
-        let stage = make_lr4_stage(cutoff_hz, sample_rate);
-        2.0 * stage.gain_db_at(hz) + gain_db
+        return 0.0;
     }
+    let fc = cutoff_hz.clamp(20.0, 1000.0);
+    let factor = match normalize_slope_order(slope_order) {
+        12 => 0.7071,
+        24 => 1.4142,
+        36 => 1.9319,
+        _ => 2.6131,
+    };
+    ((factor / (PI * fc)) * 1000.0) as f32
 }
 
 /// C1-continuous soft ceiling function.
@@ -172,12 +349,15 @@ impl PeakLimiter {
     }
 }
 
-/// Linkwitz-Riley 4th-order (24 dB/octave) low-pass processor with lock-free-friendly delay line,
-/// smoothed gain trim, phase inversion, bypass, and dynamic peak limiter.
+/// Multi-slope (12/24/36/48 dB/oct) crossover processor with subsonic HPF, Q control,
+/// lock-free delay line, smoothed gain trim, phase inversion, bypass, and peak limiter.
 #[derive(Clone, Debug)]
 pub struct SubwooferDsp {
     pub sample_rate: f64,
     pub cutoff_hz: f64,
+    pub slope_order: u8,
+    pub filter_q: f64,
+    pub subsonic_hz: f64,
     pub gain_db: f32,
     pub gain_target_linear: f32,
     pub gain_current_linear: f32,
@@ -191,10 +371,11 @@ pub struct SubwooferDsp {
     pub delay_buffer_l: Vec<f32>,
     pub delay_buffer_r: Vec<f32>,
     pub delay_write_pos: usize,
-    pub stage1_l: Biquad,
-    pub stage2_l: Biquad,
-    pub stage1_r: Biquad,
-    pub stage2_r: Biquad,
+    pub lpf_l: [Biquad; 4],
+    pub lpf_r: [Biquad; 4],
+    pub active_stages: usize,
+    pub hpf_l: Biquad,
+    pub hpf_r: Biquad,
     pub peak_limiter: PeakLimiter,
 }
 
@@ -213,11 +394,10 @@ impl SubwooferDsp {
     ) -> Self {
         let sample_rate_f = f64::from(sample_rate.max(1));
         let cutoff = f64::from(cutoff_hz).clamp(20.0, 1000.0);
-        let q = std::f64::consts::FRAC_1_SQRT_2;
-        let s1_l = Biquad::lowpass(cutoff, q, sample_rate_f);
-        let s2_l = Biquad::lowpass(cutoff, q, sample_rate_f);
-        let s1_r = Biquad::lowpass(cutoff, q, sample_rate_f);
-        let s2_r = Biquad::lowpass(cutoff, q, sample_rate_f);
+        let (lpf_l, active_stages) = build_lpf_stages(cutoff, 24, FRAC_1_SQRT_2, sample_rate_f);
+        let lpf_r = lpf_l;
+        let hpf_l = Biquad::highpass(20.0, FRAC_1_SQRT_2, sample_rate_f);
+        let hpf_r = hpf_l;
 
         let max_delay_cap = ((0.5 * sample_rate_f).round() as usize) + 2;
         let delay_samples = ((delay_ms.clamp(0.0, 500.0) as f64 * sample_rate_f / 1000.0).round()
@@ -231,6 +411,9 @@ impl SubwooferDsp {
         Self {
             sample_rate: sample_rate_f,
             cutoff_hz: cutoff,
+            slope_order: 24,
+            filter_q: FRAC_1_SQRT_2,
+            subsonic_hz: 0.0,
             gain_db,
             gain_target_linear: gain_linear,
             gain_current_linear: gain_linear,
@@ -244,53 +427,76 @@ impl SubwooferDsp {
             delay_buffer_l: vec![0.0f32; max_delay_cap],
             delay_buffer_r: vec![0.0f32; max_delay_cap],
             delay_write_pos: 0,
-            stage1_l: s1_l,
-            stage2_l: s2_l,
-            stage1_r: s1_r,
-            stage2_r: s2_r,
+            lpf_l,
+            lpf_r,
+            active_stages,
+            hpf_l,
+            hpf_r,
             peak_limiter: PeakLimiter::new(sample_rate_f),
         }
     }
 
-    pub fn reset(&mut self) {
-        self.stage1_l.reset();
-        self.stage2_l.reset();
-        self.stage1_r.reset();
-        self.stage2_r.reset();
-        self.delay_buffer_l.fill(0.0);
-        self.delay_buffer_r.fill(0.0);
-        self.delay_write_pos = 0;
-        self.gain_current_linear = self.gain_target_linear;
-        self.peak_limiter.reset();
+    fn update_lpf_coeffs(&mut self, reset_new_stages: bool) {
+        let old_active = self.active_stages;
+        let (new_stages, new_active) = build_lpf_stages(
+            self.cutoff_hz,
+            self.slope_order,
+            self.filter_q,
+            self.sample_rate,
+        );
+        self.active_stages = new_active;
+        for i in 0..new_active {
+            self.lpf_l[i].copy_coeffs_from(&new_stages[i]);
+            self.lpf_r[i].copy_coeffs_from(&new_stages[i]);
+            if reset_new_stages && i >= old_active {
+                self.lpf_l[i].reset();
+                self.lpf_r[i].reset();
+            }
+        }
     }
 
     pub fn set_cutoff(&mut self, cutoff_hz: f32) {
         let cutoff = f64::from(cutoff_hz).clamp(20.0, 1000.0);
         if (cutoff - self.cutoff_hz).abs() > 0.01 {
             self.cutoff_hz = cutoff;
-            let q = std::f64::consts::FRAC_1_SQRT_2;
-            let s1 = Biquad::lowpass(cutoff, q, self.sample_rate);
-            let s2 = Biquad::lowpass(cutoff, q, self.sample_rate);
-            self.stage1_l.b0 = s1.b0;
-            self.stage1_l.b1 = s1.b1;
-            self.stage1_l.b2 = s1.b2;
-            self.stage1_l.a1 = s1.a1;
-            self.stage1_l.a2 = s1.a2;
-            self.stage2_l.b0 = s2.b0;
-            self.stage2_l.b1 = s2.b1;
-            self.stage2_l.b2 = s2.b2;
-            self.stage2_l.a1 = s2.a1;
-            self.stage2_l.a2 = s2.a2;
-            self.stage1_r.b0 = s1.b0;
-            self.stage1_r.b1 = s1.b1;
-            self.stage1_r.b2 = s1.b2;
-            self.stage1_r.a1 = s1.a1;
-            self.stage1_r.a2 = s1.a2;
-            self.stage2_r.b0 = s2.b0;
-            self.stage2_r.b1 = s2.b1;
-            self.stage2_r.b2 = s2.b2;
-            self.stage2_r.a1 = s2.a1;
-            self.stage2_r.a2 = s2.a2;
+            self.update_lpf_coeffs(false);
+        }
+    }
+
+    pub fn set_slope_order(&mut self, order: u8) {
+        let norm = normalize_slope_order(order);
+        if norm != self.slope_order {
+            self.slope_order = norm;
+            self.update_lpf_coeffs(true);
+        }
+    }
+
+    pub fn set_filter_q(&mut self, q: f32) {
+        let q = f64::from(q).clamp(0.5, 2.0);
+        if (q - self.filter_q).abs() > 0.001 {
+            self.filter_q = q;
+            self.update_lpf_coeffs(false);
+        }
+    }
+
+    pub fn set_subsonic_hz(&mut self, hz: f32) {
+        let clean = if hz < 5.0 {
+            0.0
+        } else {
+            f64::from(hz).clamp(5.0, 120.0)
+        };
+        if (clean - self.subsonic_hz).abs() > 0.05 {
+            let was_off = self.subsonic_hz < 5.0;
+            self.subsonic_hz = clean;
+            if clean >= 5.0 {
+                let h = Biquad::highpass(clean, FRAC_1_SQRT_2, self.sample_rate);
+                self.hpf_l.copy_coeffs_from(&h);
+                self.hpf_r.copy_coeffs_from(&h);
+                if was_off {
+                    self.hpf_l.reset();
+                    self.hpf_r.reset();
+                }
+            }
         }
     }
 
@@ -313,8 +519,10 @@ impl SubwooferDsp {
     pub fn set_stereo(&mut self, stereo: bool) {
         if self.stereo != stereo {
             self.stereo = stereo;
-            self.stage1_r.reset();
-            self.stage2_r.reset();
+            for stage in &mut self.lpf_r {
+                stage.reset();
+            }
+            self.hpf_r.reset();
         }
     }
 
@@ -339,13 +547,28 @@ impl SubwooferDsp {
         self.direct_sum = direct_sum;
     }
 
-    /// Evaluates the total magnitude response of the LR4 filter at `hz`.
-    pub fn lr4_gain_db_at(&self, hz: f64) -> f64 {
-        if self.bypass {
-            self.gain_db as f64
+    pub fn limiter_gain_reduction_db(&self) -> f32 {
+        if !self.limiter {
+            0.0
         } else {
-            self.stage1_l.gain_db_at(hz) + self.stage2_l.gain_db_at(hz) + self.gain_db as f64
+            20.0 * self.peak_limiter.env_gain.clamp(1e-4, 1.0).log10()
         }
+    }
+
+    /// Evaluates the current crossover magnitude response in dB at `hz`.
+    #[allow(dead_code)]
+    pub fn magnitude_db_at(&self, hz: f64) -> f64 {
+        if self.bypass {
+            return self.gain_db as f64;
+        }
+        let mut total = self.gain_db as f64;
+        for stage in &self.lpf_l[..self.active_stages] {
+            total += stage.gain_db_at(hz);
+        }
+        if self.subsonic_hz >= 5.0 {
+            total += self.hpf_l.gain_db_at(hz);
+        }
+        total
     }
 
     #[inline]
@@ -365,15 +588,27 @@ impl SubwooferDsp {
         let (filtered_l, filtered_r) = if self.bypass {
             (raw_l, raw_r)
         } else if self.stereo {
-            let s1_l = self.stage1_l.run(raw_l as f64);
-            let s2_l = self.stage2_l.run(s1_l) as f32;
-            let s1_r = self.stage1_r.run(raw_r as f64);
-            let s2_r = self.stage2_r.run(s1_r) as f32;
-            (s2_l, s2_r)
+            let mut xl = raw_l as f64;
+            let mut xr = raw_r as f64;
+            if self.subsonic_hz >= 5.0 {
+                xl = self.hpf_l.run(xl);
+                xr = self.hpf_r.run(xr);
+            }
+            for i in 0..self.active_stages {
+                xl = self.lpf_l[i].run(xl);
+                xr = self.lpf_r[i].run(xr);
+            }
+            (xl as f32, xr as f32)
         } else {
-            let s1 = self.stage1_l.run(raw_l as f64);
-            let s2 = self.stage2_l.run(s1) as f32;
-            (s2, s2)
+            let mut x = raw_l as f64;
+            if self.subsonic_hz >= 5.0 {
+                x = self.hpf_l.run(x);
+            }
+            for i in 0..self.active_stages {
+                x = self.lpf_l[i].run(x);
+            }
+            let xf = x as f32;
+            (xf, xf)
         };
 
         let (del_l, del_r) = if self.delay_samples > 0 {
@@ -401,6 +636,7 @@ impl SubwooferDsp {
     }
 
     /// Process interleaved stereo audio samples in-place.
+    #[allow(dead_code)]
     pub fn process(&mut self, samples: &mut [f32]) {
         for frame in samples.chunks_exact_mut(2) {
             let out = self.process_frame([frame[0], frame[1]]);
@@ -427,7 +663,7 @@ impl AdaptiveResampler {
         let to_f = to_rate.max(1) as f64;
         let aa_enabled = from_rate > to_rate.saturating_add(100);
         let aa_fc = (0.45 * to_f).clamp(100.0, from_f * 0.49);
-        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let q = FRAC_1_SQRT_2;
         Self {
             base_ratio: from_f / to_f,
             phase: 1.0,
@@ -510,6 +746,9 @@ pub struct JitterController {
     steady_cb_out: usize,
     packet_frames: usize,
     last_gap_frames: usize,
+    pub overrun_trims: u64,
+    last_trough: usize,
+    last_drift_ppm: f32,
 }
 
 impl JitterController {
@@ -533,6 +772,9 @@ impl JitterController {
             steady_cb_out: 0,
             packet_frames: 0,
             last_gap_frames: 0,
+            overrun_trims: 0,
+            last_trough: 0,
+            last_drift_ppm: 0.0,
         }
     }
 
@@ -582,6 +824,7 @@ impl JitterController {
             self.ramp = 0.0;
             self.err_smooth = 0.0;
             self.step_ratio = self.base_ratio;
+            self.last_drift_ppm = 0.0;
             self.post_window_count = 0;
             self.post_window_idx = 0;
         }
@@ -604,6 +847,7 @@ impl JitterController {
         self.ramp = 0.0;
         self.err_smooth = 0.0;
         self.step_ratio = self.base_ratio;
+        self.last_drift_ppm = 0.0;
         self.post_window_count = 0;
     }
 
@@ -617,6 +861,7 @@ impl JitterController {
             if self.silent_callbacks <= 4 {
                 self.cushion_ms = (self.cushion_ms + 2.0).min(14.0);
             }
+            self.last_trough = 0;
             return;
         }
         if !self.primed {
@@ -631,8 +876,11 @@ impl JitterController {
 
         if fifo.len() > max_post {
             fifo.drain(..fifo.len() - keep_post);
+            self.overrun_trims = self.overrun_trims.saturating_add(1);
             self.err_smooth = 0.0;
             self.step_ratio = self.base_ratio;
+            self.last_drift_ppm = 0.0;
+            self.last_trough = fifo.len();
             self.post_window_count = 0;
             return;
         }
@@ -646,11 +894,13 @@ impl JitterController {
             .copied()
             .min()
             .unwrap_or(target_trough);
+        self.last_trough = min_post;
 
         let fill_err = (min_post as f64 - target_trough as f64) / (target_trough as f64).max(128.0);
         self.err_smooth += 0.05 * (fill_err - self.err_smooth);
         let trim = (self.err_smooth * 0.004).clamp(-0.008, 0.008);
         self.step_ratio = self.base_ratio * (1.0 + trim);
+        self.last_drift_ppm = ((self.step_ratio / self.base_ratio) - 1.0) as f32 * 1_000_000.0;
     }
 
     pub fn estimated_buffer_ms(&self, post_fill: usize, needed_out_frames: usize) -> f32 {
@@ -662,6 +912,22 @@ impl JitterController {
         let fifo_ms = post_fill as f32 * 1000.0 / self.in_rate as f32;
         let out_ms = cb_out as f32 * 1000.0 / self.out_rate as f32;
         fifo_ms + out_ms
+    }
+
+    pub fn trough_frames(&self) -> usize {
+        self.last_trough
+    }
+
+    pub fn drift_ppm(&self) -> f32 {
+        self.last_drift_ppm
+    }
+
+    pub fn overrun_trims(&self) -> u64 {
+        self.overrun_trims
+    }
+
+    pub fn cushion_ms(&self) -> f64 {
+        self.cushion_ms
     }
 }
 
@@ -744,13 +1010,56 @@ pub fn compute_spectrum_db(samples: &[f32], out_bins: &mut Vec<f32>) {
     }
 }
 
+/// Integrates FFT bin levels into 30 ISO 1/3-octave RTA bands (25 Hz - 20 kHz).
+pub fn compute_rta_30_bands(fft_db: &[f32], sample_rate: f32, out_bands: &mut [f32; 30]) {
+    if fft_db.is_empty() {
+        out_bands.fill(-96.0);
+        return;
+    }
+
+    const HALF_THIRD_OCT: f32 = 1.12246205; // 2^(1/6)
+    const HANN_ENBW: f32 = 1.5;
+
+    let max_idx = fft_db.len() - 1;
+    let sr = sample_rate.max(8000.0);
+    let df = sr / FFT_SIZE as f32;
+    let nyquist_margin = sr * 0.49;
+
+    for (idx, &fc) in RTA_30_FREQS.iter().enumerate() {
+        if fc >= nyquist_margin {
+            out_bands[idx] = -96.0;
+            continue;
+        }
+        let f_lo = fc / HALF_THIRD_OCT;
+        let f_hi = (fc * HALF_THIRD_OCT).min(nyquist_margin);
+        let b_lo_f = (f_lo / df).clamp(1.0, max_idx as f32);
+        let b_hi_f = (f_hi / df).clamp(1.0, max_idx as f32);
+        let b_start = b_lo_f.ceil() as usize;
+        let b_end = (b_hi_f.floor() as usize).min(max_idx);
+
+        if b_end > b_start {
+            let mut power_sum = 0.0f32;
+            for &db in &fft_db[b_start..=b_end] {
+                power_sum += 10.0f32.powf(db.clamp(-120.0, 24.0) / 10.0);
+            }
+            out_bands[idx] = 10.0 * (power_sum / HANN_ENBW).max(1e-12).log10();
+        } else {
+            let bf = (fc / df).clamp(1.0, max_idx as f32);
+            let i0 = bf.floor() as usize;
+            let i1 = (i0 + 1).min(max_idx);
+            let frac = bf - i0 as f32;
+            out_bands[idx] = fft_db[i0] + (fft_db[i1] - fft_db[i0]) * frac;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn biquad_butterworth_lowpass_response() {
-        let lpf = Biquad::lowpass(80.0, std::f64::consts::FRAC_1_SQRT_2, 44100.0);
+        let lpf = Biquad::lowpass(80.0, FRAC_1_SQRT_2, 44100.0);
 
         let gain_20 = lpf.gain_db_at(20.0);
         assert!(
@@ -772,26 +1081,51 @@ mod tests {
     }
 
     #[test]
-    fn subwoofer_dsp_lr4_crossover_response() {
-        let dsp = SubwooferDsp::new(80.0, 0.0, 0.0, false, false, false, false, false, 44100);
+    fn biquad_highpass_subsonic_response() {
+        let hpf = Biquad::highpass(20.0, FRAC_1_SQRT_2, 48000.0);
 
-        let gain_20 = dsp.stage1_l.gain_db_at(20.0) + dsp.stage2_l.gain_db_at(20.0);
+        let gain_100 = hpf.gain_db_at(100.0);
+        assert!(gain_100.abs() < 0.1, "100 Hz should be flat (~0 dB), got {gain_100}");
+
+        let gain_20 = hpf.gain_db_at(20.0);
         assert!(
-            gain_20.abs() < 0.2,
-            "20 Hz sub-bass should be ~0 dB, got {gain_20}"
+            (gain_20 - (-3.01)).abs() < 0.1,
+            "20 Hz HPF cutoff should be ~ -3.01 dB, got {gain_20}"
         );
 
-        let gain_80 = dsp.stage1_l.gain_db_at(80.0) + dsp.stage2_l.gain_db_at(80.0);
+        let gain_10 = hpf.gain_db_at(10.0);
         assert!(
-            (gain_80 - (-6.02)).abs() < 0.25,
-            "LR4 crossover at 80 Hz must be -6.02 dB, got {gain_80}"
+            (gain_10 - (-12.3)).abs() < 0.5,
+            "10 Hz 1 octave below 20 Hz HPF should be ~ -12.3 dB, got {gain_10}"
         );
+    }
 
-        let gain_160 = dsp.stage1_l.gain_db_at(160.0) + dsp.stage2_l.gain_db_at(160.0);
-        assert!(
-            (gain_160 - (-24.6)).abs() < 1.0,
-            "LR4 rolloff 1 octave above cutoff must be ~ -24 dB/oct, got {gain_160}"
-        );
+    #[test]
+    fn crossover_multi_slope_responses() {
+        for &(order, expected_cut_db, expected_oct_db) in &[
+            (12u8, -3.01f64, -12.3f64),
+            (24u8, -6.02f64, -24.6f64),
+            (36u8, -3.01f64, -36.1f64),
+            (48u8, -6.02f64, -48.2f64),
+        ] {
+            let mut dsp = SubwooferDsp::new(80.0, 0.0, 0.0, false, false, false, false, false, 48000);
+            dsp.set_slope_order(order);
+
+            let g20 = dsp.magnitude_db_at(20.0);
+            assert!(g20.abs() < 0.2, "Order {order} at 20 Hz expected ~0 dB, got {g20}");
+
+            let g80 = dsp.magnitude_db_at(80.0);
+            assert!(
+                (g80 - expected_cut_db).abs() < 0.3,
+                "Order {order} at 80 Hz expected {expected_cut_db} dB, got {g80}"
+            );
+
+            let g160 = dsp.magnitude_db_at(160.0);
+            assert!(
+                (g160 - expected_oct_db).abs() < 1.2,
+                "Order {order} at 160 Hz expected ~{expected_oct_db} dB, got {g160}"
+            );
+        }
     }
 
     #[test]
@@ -823,11 +1157,12 @@ mod tests {
         pulse[1] = -0.5;
         dsp.process(&mut pulse);
 
-        // First 44 frames must still output the initial zero buffer
         for i in 0..88 {
-            assert_eq!(pulse[i], 0.0, "Sample {i} should still be zero before 44-frame delay");
+            assert_eq!(
+                pulse[i], 0.0,
+                "Sample {i} should still be zero before 44-frame delay"
+            );
         }
-        // Frame 44 (indices 88, 89) must yield the impulse from frame 0
         assert!((pulse[88] - 0.75).abs() < 1e-6);
         assert!((pulse[89] - (-0.5)).abs() < 1e-6);
     }
@@ -878,7 +1213,10 @@ mod tests {
         for step in -200..=200 {
             let x = step as f32 * 0.05;
             let y = soft_ceiling(x);
-            assert!(y > -1.0 && y < 1.0, "Output {y} out of strict (-1, 1) bounds at x={x}");
+            assert!(
+                y > -1.0 && y < 1.0,
+                "Output {y} out of strict (-1, 1) bounds at x={x}"
+            );
             assert!(y >= prev, "Must remain monotonic at x={x}");
             prev = y;
         }
@@ -894,7 +1232,10 @@ mod tests {
         for n in 0..4800 {
             let s = 4.0 * (2.0 * std::f32::consts::PI * 60.0 * n as f32 / 48000.0).sin();
             let (out_l, out_r) = limiter.process(s, s);
-            assert!((-1.0..=1.0).contains(&out_l), "Sample {n} exceeded bounds: {out_l}");
+            assert!(
+                (-1.0..=1.0).contains(&out_l),
+                "Sample {n} exceeded bounds: {out_l}"
+            );
             assert_eq!(out_l, out_r);
             if n >= 2400 {
                 max_steady = max_steady.max(out_l.abs());
@@ -912,7 +1253,6 @@ mod tests {
 
     #[test]
     fn adaptive_resampler_identity_and_conversion() {
-        // 1:1 rate preserves frames exactly after 2-frame Catmull-Rom lookahead
         let mut id = AdaptiveResampler::new(48000, 48000);
         let mut fifo = VecDeque::new();
         for i in 1..=10 {
@@ -929,7 +1269,6 @@ mod tests {
             assert!((pulled[i + 2][1] + expected).abs() < 1e-6);
         }
 
-        // Cross-rate 44100 -> 48000 produces smooth sine frames without losing leftovers
         let mut up = AdaptiveResampler::new(44100, 48000);
         let mut up_fifo = VecDeque::new();
         for n in 0..4410 {
@@ -940,8 +1279,11 @@ mod tests {
         while let Some(f) = up.next_frame(&mut up_fifo, up.base_ratio()) {
             up_out.push(f);
         }
-        // ~4800 output frames from 4410 input frames
-        assert!((up_out.len() as isize - 4800).abs() <= 4, "Got {}", up_out.len());
+        assert!(
+            (up_out.len() as isize - 4800).abs() <= 4,
+            "Got {}",
+            up_out.len()
+        );
     }
 
     #[test]
@@ -978,6 +1320,37 @@ mod tests {
     }
 
     #[test]
+    fn rta_30_bands_tracks_low_and_high_tones() {
+        let mut samples = vec![0.0f32; FFT_SIZE];
+        for (n, s) in samples.iter_mut().enumerate() {
+            let t = n as f32 / 48000.0;
+            *s = 0.5 * (2.0 * std::f32::consts::PI * 80.0 * t).sin()
+                + 0.5 * (2.0 * std::f32::consts::PI * 4000.0 * t).sin();
+        }
+        let mut fft_db = Vec::new();
+        compute_spectrum_db(&samples, &mut fft_db);
+        let mut bands = [-96.0f32; 30];
+        compute_rta_30_bands(&fft_db, 48000.0, &mut bands);
+
+        // Band 5 is 80 Hz, Band 22 is 4000 Hz, Band 13 is 500 Hz
+        assert!(
+            bands[5] > -10.0,
+            "Expected 80 Hz band (idx 5) > -10 dB, got {}",
+            bands[5]
+        );
+        assert!(
+            bands[22] > -10.0,
+            "Expected 4000 Hz band (idx 22) > -10 dB, got {}",
+            bands[22]
+        );
+        assert!(
+            bands[13] < -35.0,
+            "Expected 500 Hz midpoint (idx 13) < -35 dB, got {}",
+            bands[13]
+        );
+    }
+
+    #[test]
     fn jitter_controller_trims_startup_backlog() {
         let mut jc = JitterController::new(48000, 48000);
         let mut fifo = VecDeque::new();
@@ -988,9 +1361,7 @@ mod tests {
         let ratio = jc.begin_callback(&mut fifo, 2400, 480);
         assert!((ratio - 1.0).abs() < 1e-9);
         assert!(jc.is_primed());
-        // Must trim 50 ms backlog down to needed_in (480) + cushion (144 = 3 ms)
         assert_eq!(fifo.len(), 624);
-        // Kept newest tail rather than stale startup audio
         assert!((fifo.front().unwrap()[0] - (2400 - 624) as f32 * 0.001).abs() < 1e-6);
     }
 
@@ -1042,8 +1413,10 @@ mod tests {
         }
 
         assert!(was_primed);
-        assert_eq!(underruns_after_prime, 0, "Expected zero underruns after priming");
-        // Trough should stay near 3 ms (144 frames <= 288 = 6 ms)
+        assert_eq!(
+            underruns_after_prime, 0,
+            "Expected zero underruns after priming"
+        );
         assert!(
             min_post_after_settle <= 288 && min_post_after_settle >= 64,
             "Unexpected steady trough: {min_post_after_settle} frames"
@@ -1055,13 +1428,11 @@ mod tests {
         let mut jc = JitterController::new(48000, 48000);
         let mut fifo = VecDeque::new();
 
-        // Underrun right after receiving capture audio (real mid-playback jitter)
         jc.begin_callback(&mut fifo, 480, 480);
         fifo.clear();
         jc.end_callback(&mut fifo, 480, true);
         assert!((jc.cushion_ms - 5.0).abs() < 1e-9);
 
-        // Underrun after 5 silent callbacks (WASAPI idle pause) must NOT inflate cushion
         for _ in 0..5 {
             jc.begin_callback(&mut fifo, 0, 480);
         }
